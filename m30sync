@@ -838,6 +838,12 @@ def pick_playlists(all_playlists, names, ids=()):
         else:
             chosen.append(p)
     for want in names:
+        # An id pasted into the name flag is unambiguous — ids are unique, so
+        # accept it rather than making the caller remember which flag takes what.
+        id_hit = by_id.get((want or "").strip())
+        if id_hit is not None:
+            chosen.append(id_hit)
+            continue
         exact = [p for p in all_playlists if (p.get("name") or "") == want]
         if not exact:
             exact = [p for p in all_playlists if (p.get("name") or "").strip() == want.strip()]
@@ -1489,7 +1495,8 @@ def main():
     ap.add_argument("--clean", action="store_true",
                     help="Only delete M30 database files, skip transfer")
     # ── Navidrome playlists ──
-    ap.add_argument("--nd-playlist", action="append", metavar="NAME", default=[],
+    ap.add_argument("--nd-playlist", "--ndplaylist", action="append", metavar="NAME",
+                    default=[], dest="nd_playlist",
                     help="Write a Navidrome playlist to the card as an .m3u "
                          "(exact name or unique substring; repeatable)")
     ap.add_argument("--nd-playlist-all", action="store_true",
