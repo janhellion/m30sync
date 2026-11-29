@@ -11,14 +11,18 @@ Usage:
 
 Behaviour:
   1. Finds all FLAC/MP3 under source paths
-  2. Strips tags down to TITLE, ARTIST, ALBUM, TRACKNUMBER, GENRE (single), DATE
-  3. Copies to M30 with standardised filenames
+  2. Copies each file to a staging directory, strips the COPY's tags down to
+     TITLE, ARTIST, ALBUM, TRACKNUMBER, GENRE (single), DATE
+     — the source library is never opened for writing
+  3. Copies the staged file to the M30 under a *.m30part name, fsyncs, then
+     renames it, so an interrupted transfer never leaves a truncated track
   4. For directories: prompts to merge album into a single gapless FLAC
   5. For M3U playlists: resolves paths and uploads as a named folder
   6. Prompts to delete MUSIC.LIB + ALBUM.PIC so M30 rebuilds its DB
 """
 
 import argparse
+import atexit
 import os
 import shutil
 import stat
@@ -166,6 +170,47 @@ def strip_tags(path):
     return None
 
 
+def stage_and_strip(src, stage_dir, strip=True):
+    """Copy src into stage_dir and strip tags on the COPY.
+
+    The source file is copied, never opened for writing: the library keeps its
+    full tag set (MusicBrainz IDs, ReplayGain, composer, album artist). Only the
+    staged copy is reduced to the fields the ATJ chipset can parse.
+    """
+    src = Path(src)
+    staged = Path(stage_dir) / src.name
+    shutil.copy2(str(src), str(staged))
+    tags = strip_tags(str(staged)) if strip else read_tags_quiet(src)
+    if not tags:
+        tags = read_tags_quiet(src)
+    return staged, tags
+
+
+def put_on_device(staged, dst):
+    """Land staged on the device through a *.m30part temporary name, then rename.
+
+    A cable pulled mid-copy leaves a .m30part file behind, never a truncated
+    track under the real name — and never a half-written file the player will
+    index. Rename is atomic within the same filesystem.
+    """
+    staged, dst = Path(staged), Path(dst)
+    part = dst.with_name(dst.name + ".m30part")
+    try:
+        shutil.copy2(str(staged), str(part))
+        with open(part, "rb+") as fh:
+            os.fsync(fh.fileno())
+        want, got = staged.stat().st_size, part.stat().st_size
+        if want != got:
+            raise OSError(f"short write: {got} of {want} bytes")
+        os.replace(str(part), str(dst))
+    except BaseException:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def read_tags_quiet(path):
     """Read tags without modifying the file."""
     ext = Path(path).suffix.lower()
@@ -218,6 +263,7 @@ def merge_gapless(files, output_path):
     cmd += [
         "-filter_complex", filter_str,
         "-map", "[a]",
+        "-map_metadata", "-1",
         "-c:a", "flac",
         "-compression_level", "5",
         "-ar", "44100",
@@ -290,13 +336,8 @@ def copy_gapless_album(sources, m30, args):
 
     print(f"  Merging {len(files)} tracks into one gapless file...")
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Strip tags on all source files first
-        stripped = []
-        for f in files:
-            tags = strip_tags(str(f))
-            stripped.append((f, tags))
-
-        # Merge
+        # No stripping happens here: the merge decodes the originals to PCM, so
+        # their tags are irrelevant, and the library must stay untouched.
         merged_tmp = Path(tmpdir) / merge_name
         if not merge_gapless(files, merged_tmp):
             print("  Merge failed.")
@@ -304,25 +345,23 @@ def copy_gapless_album(sources, m30, args):
 
         # Tag the merged file
         total_tracks, artist, album, genre, year = get_common_tags(files)
-        if artist:
-            FLAC(str(merged_tmp))
-            merged_flac = FLAC(str(merged_tmp))
-            merged_flac.clear()
-            merged_flac["TITLE"] = album or dir_name
-            merged_flac["ARTIST"] = artist
-            merged_flac["ALBUM"] = album or dir_name
-            merged_flac["TRACKNUMBER"] = "1"
-            merged_flac["GENRE"] = genre or ""
-            merged_flac["DATE"] = year or ""
-            # Build CUE sheet for chapter navigation
-            cue = build_cue_sheet(files, artist, album, year)
-            if cue:
-                merged_flac["CUESHEET"] = cue
-            merged_flac.save()
+        merged_flac = FLAC(str(merged_tmp))
+        merged_flac.clear()
+        merged_flac["TITLE"] = album or dir_name
+        merged_flac["ARTIST"] = artist
+        merged_flac["ALBUM"] = album or dir_name
+        merged_flac["TRACKNUMBER"] = "1"
+        merged_flac["GENRE"] = genre
+        merged_flac["DATE"] = year
+        # Build CUE sheet for chapter navigation
+        cue = build_cue_sheet(files, artist, album, year)
+        if cue:
+            merged_flac["CUESHEET"] = cue
+        merged_flac.save()
 
         # Copy to M30
         size_mb = merged_tmp.stat().st_size / (1024**2)
-        shutil.copy2(str(merged_tmp), str(dst))
+        put_on_device(merged_tmp, dst)
         print(f"  OK  ({size_mb:.1f} MB) — {merge_name}")
         return len(files)
 
@@ -408,11 +447,14 @@ def copy_playlist(playlist_path, m30, args):
 
     print(f"  Playlist \"{folder_name}\": {len(files)} tracks")
 
+    stage_dir = tempfile.mkdtemp(dir=(args.stage or None), prefix="m30stage-")
+    atexit.register(shutil.rmtree, stage_dir, ignore_errors=True)
+
     copied = skipped = errors = 0
     for src in files:
         print(f"    {src.name}  ", end="", flush=True)
         try:
-            tags = strip_tags(str(src))
+            staged, tags = stage_and_strip(src, stage_dir, strip=not args.no_strip)
         except Exception as e:
             print(f"ERROR: {e}")
             errors += 1
@@ -435,7 +477,11 @@ def copy_playlist(playlist_path, m30, args):
             skipped += 1
             continue
 
-        shutil.copy2(str(src), str(dst))
+        put_on_device(staged, dst)
+        try:
+            staged.unlink()
+        except OSError:
+            pass
         copied += 1
         print("OK")
 
@@ -466,10 +512,13 @@ def collect_sources(paths):
 
 
 def sync(args):
-    m30 = Path(M30_MOUNT)
+    m30 = Path(getattr(args, "target", None) or M30_MOUNT)
     if not m30.is_dir():
-        print(f"ERROR: M30 not mounted at {M30_MOUNT}")
+        print(f"ERROR: M30 not mounted at {m30}")
         sys.exit(1)
+
+    stage_dir = tempfile.mkdtemp(dir=(args.stage or None), prefix="m30stage-")
+    atexit.register(shutil.rmtree, stage_dir, ignore_errors=True)
 
     st = os.statvfs(str(m30))
     free_gb = st.f_frsize * st.f_bavail / (1024**3)
@@ -512,7 +561,7 @@ def sync(args):
     if args.dry_run:
         print("DRY RUN\n")
         for src, _ in sources[:20]:
-            tags = strip_tags(src)
+            tags = read_tags_quiet(src)
             if tags:
                 a, t, al, tr, g, y = tags
                 print(f"  {src.name}  →  {a} — {t}")
@@ -545,7 +594,7 @@ def sync(args):
             print(f"[{idx}/{len(sources)}] {src.name}  ", end="", flush=True)
 
             try:
-                tags = strip_tags(str(src))
+                staged, tags = stage_and_strip(src, stage_dir, strip=not args.no_strip)
             except Exception as e:
                 print(f"ERROR: {e}")
                 error_cnt += 1
@@ -580,20 +629,26 @@ def sync(args):
                 continue
 
             try:
-                shutil.copy2(str(src), str(dst))
+                put_on_device(staged, dst)
                 copied += 1
-                total_bytes += src.stat().st_size
-                print(f"OK  ({src.stat().st_size / 1024**2:.1f} MB)")
+                total_bytes += staged.stat().st_size
+                print(f"OK  ({staged.stat().st_size / 1024**2:.1f} MB)")
             except Exception:
                 try:
-                    os.chmod(str(dst), stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
-                    shutil.copy2(str(src), str(dst))
+                    if dst.exists():
+                        os.chmod(str(dst), stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
+                    put_on_device(staged, dst)
                     copied += 1
-                    total_bytes += src.stat().st_size
-                    print(f"OK (chmod) ({src.stat().st_size / 1024**2:.1f} MB)")
+                    total_bytes += staged.stat().st_size
+                    print(f"OK (chmod) ({staged.stat().st_size / 1024**2:.1f} MB)")
                 except Exception as e2:
                     print(f"ERROR: {e2}")
                     error_cnt += 1
+            finally:
+                try:
+                    staged.unlink()
+                except OSError:
+                    pass
 
         print(f"\n{'=' * 50}")
         print(f"Copied: {copied}  |  Skipped: {skipped_cnt}  |  Errors: {error_cnt}")
@@ -624,9 +679,9 @@ def prompt_db_cleanup(m30, args):
 
 def cmd_clean(args):
     """--clean: just remove M30 database files."""
-    m30 = Path(M30_MOUNT)
+    m30 = Path(getattr(args, "target", None) or M30_MOUNT)
     if not m30.is_dir():
-        print(f"M30 not mounted at {M30_MOUNT}")
+        print(f"M30 not mounted at {m30}")
         return
     removed = 0
     for db in DB_FILES:
@@ -662,6 +717,12 @@ def main():
                     help="Skip gapless prompt, copy individual files")
     ap.add_argument("--force", action="store_true",
                     help="Overwrite existing files on M30")
+    ap.add_argument("--no-strip", action="store_true",
+                    help="Copy files without reducing their tags (library tags are never touched either way)")
+    ap.add_argument("--stage", metavar="DIR",
+                    help="Directory for the staging copies (default: system temp)")
+    ap.add_argument("--target", metavar="DIR",
+                    help="Override the device mount point (testing)")
     ap.add_argument("--clean", action="store_true",
                     help="Only delete M30 database files, skip transfer")
     args = ap.parse_args()
