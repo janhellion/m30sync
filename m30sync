@@ -5,7 +5,10 @@ m30sync — Transfer music to Mechen M30 with tag stripping + DB reset.
 Usage:
   m30sync /path/to/source/file.flac                  # single file
   m30sync /path/to/source/directory/                 # all files in dir (asks about gapless merge)
-  m30sync /path/to/playlist.m3u                      # upload playlist as folder
+  m30sync /path/to/playlist.m3u                      # upload playlist as folder (legacy)
+  m30sync --nd-list                                  # list Navidrome playlists
+  m30sync --nd-playlist "Chill Mix"                  # Navidrome playlist -> real .m3u on the card
+  m30sync --nd-playlist "Chill Mix" --nd-copy-missing  # ... and copy the tracks it needs
   m30sync --clean                                     # only remove M30 DB files
   m30sync --gapless /path/to/album/                   # force merge without prompt
 
@@ -17,13 +20,22 @@ Behaviour:
   3. Copies the staged file to the M30 under a *.m30part name, fsyncs, then
      renames it, so an interrupted transfer never leaves a truncated track
   4. For directories: prompts to merge album into a single gapless FLAC
-  5. For M3U playlists: resolves paths and uploads as a named folder
-  6. Prompts to delete MUSIC.LIB + ALBUM.PIC so M30 rebuilds its DB
+  5. For local M3U playlists: resolves paths and uploads as a named folder
+  6. Every copy is recorded in M30MAP.TSV (source path -> card path), because
+     destination names are derived and cannot be recomputed later
+  7. --nd-playlist writes a Navidrome playlist as an .m3u of card-relative
+     paths; the player indexes it into M3U.LIB on the next filelist update,
+     which runs when you unplug. Tracks are not copied unless asked.
+  8. Prompts to delete MUSIC.LIB + ALBUM.PIC so M30 rebuilds its DB
 """
 
 import argparse
 import atexit
+import hashlib
+import json
 import os
+import re
+import secrets
 import unicodedata
 import shutil
 import stat
@@ -31,8 +43,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
+from collections import Counter
 from pathlib import Path
 
+from mutagen import File as MutagenFile
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, TRCK, TCON, TYER
 
@@ -389,7 +405,7 @@ def get_common_tags(files):
     )
 
 
-def copy_gapless_album(sources, m30, args):
+def copy_gapless_album(sources, m30, args, cmap=None):
     """Merge + upload a gapless album. sources is list of (Path, rel_dir)."""
     files = [s[0] for s in sources]
     # Determine album name from directory or tags
@@ -438,6 +454,12 @@ def copy_gapless_album(sources, m30, args):
         # Copy to M30
         size_mb = merged_tmp.stat().st_size / (1024**2)
         put_on_device(merged_tmp, dst)
+        if cmap is not None:
+            # Album-level row: a merged file cannot be resolved per track, but the
+            # row lets playlist sync say "this album is one gapless file" instead
+            # of "not on card".
+            cmap.record(files[0], dst, tags=(artist, album or dir_name,
+                                             album or dir_name, "1"), via="merge")
         print(f"  OK  ({size_mb:.1f} MB) — {merge_name}")
         return len(files)
 
@@ -509,8 +531,13 @@ def parse_m3u(playlist_path):
     return files
 
 
-def copy_playlist(playlist_path, m30, args):
-    """Upload playlist tracks as a named folder on the M30."""
+def copy_playlist(playlist_path, m30, args, cmap=None):
+    """Upload playlist tracks as a named folder on the M30.
+
+    This is the pre-0.4 behaviour: it copies audio into a folder named after the
+    playlist. Playback order inside a folder is alphabetical by filename, not the
+    playlist order — use --nd-playlist for a real playlist on the device.
+    """
     playlist_path = Path(playlist_path)
     folder_name = safe_name(playlist_path.stem)
     target_dir = m30 / folder_name
@@ -552,11 +579,15 @@ def copy_playlist(playlist_path, m30, args):
 
         dst = target_dir / target_name
         if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            if cmap is not None:
+                cmap.record(src, dst, tags)
             print("exists")
             skipped += 1
             continue
 
         put_on_device(staged, dst)
+        if cmap is not None:
+            cmap.record(src, dst, tags)
         try:
             staged.unlink()
         except OSError:
@@ -565,6 +596,602 @@ def copy_playlist(playlist_path, m30, args):
         print("OK")
 
     return copied, skipped, errors
+
+
+# ── card map: source path -> file on the card ───────────────────────
+#
+# Destination names are derived (track prefix, ASCII fold, (2)/(3) collision
+# counters), so they cannot be recomputed later with confidence. Every copy
+# records the pair here and playlists resolve from this file. Rows are also
+# added from the playlist side when a track is matched by its own tags, so a
+# card filled before this file existed still heals into an exact map.
+
+MAP_FILE = "M30MAP.TSV"
+MAP_COLUMNS = ["src_rel", "dest_rel", "artist", "album", "title", "track",
+               "media_id", "via"]
+
+
+def write_file_atomic(dst, data):
+    """Land a small file on the card through *.m30part, like every track copy."""
+    dst = Path(dst)
+    part = dst.with_name(dst.name + ".m30part")
+    try:
+        with open(part, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(part), str(dst))
+    except BaseException:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+
+
+class CardMap:
+    """src path (relative to the library root) -> destination on the card."""
+
+    def __init__(self, m30, library_root):
+        self.m30 = Path(m30)
+        self.path = self.m30 / MAP_FILE
+        self.root = Path(library_root).expanduser()
+        self.rows = {}        # src_rel -> row
+        self.by_dest = {}     # dest_rel -> row (the persistent key)
+        self.dirty = False
+        self._load()
+
+    def _load(self):
+        if not self.path.is_file():
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+                header = f.readline().rstrip("\r\n").split("\t")
+                if header[:len(MAP_COLUMNS)] != MAP_COLUMNS:
+                    print(f"  note: {MAP_FILE} has an unknown layout — ignored")
+                    return
+                for line in f:
+                    parts = line.rstrip("\r\n").split("\t")
+                    if len(parts) < len(MAP_COLUMNS) or not parts[1]:
+                        continue
+                    row = dict(zip(MAP_COLUMNS, parts))
+                    if row["src_rel"]:
+                        self.rows[row["src_rel"]] = row
+                    self.by_dest[row["dest_rel"]] = row
+        except OSError as e:
+            print(f"  note: cannot read {MAP_FILE}: {e}")
+
+    def src_rel(self, src):
+        try:
+            return Path(src).resolve().relative_to(self.root.resolve()).as_posix()
+        except (ValueError, OSError):
+            return ""
+
+    def record(self, src, dst, tags=None, media_id="", via="copy"):
+        artist, title, album, track = ("", "", "", "")
+        if tags:
+            artist, title, album, track = tags[0], tags[1], tags[2], tags[3]
+        src_rel = self.src_rel(src)
+        row = {"src_rel": src_rel,
+               "dest_rel": Path(dst).relative_to(self.m30).as_posix(),
+               "artist": artist or "", "album": album or "",
+               "title": title or "", "track": track or "",
+               "media_id": media_id or "", "via": via}
+        # One destination per source: drop any older row that pointed elsewhere.
+        old = self.rows.get(src_rel) if src_rel else None
+        if old and old["dest_rel"] != row["dest_rel"]:
+            self.by_dest.pop(old["dest_rel"], None)
+        if src_rel:
+            self.rows[src_rel] = row
+        self.by_dest[row["dest_rel"]] = row
+        self.dirty = True
+        return row
+
+    def record_dest(self, dest_rel, entry=None, via="tags"):
+        """Remember a track that was already on the card (matched by tags)."""
+        entry = entry or {}
+        row = {"src_rel": (entry.get("path") or "").lstrip("/"),
+               "dest_rel": dest_rel,
+               "artist": entry.get("artist", ""), "album": entry.get("album", ""),
+               "title": entry.get("title", ""), "track": str(entry.get("track", "")),
+               "media_id": entry.get("id", ""), "via": via}
+        if row["src_rel"]:
+            self.rows[row["src_rel"]] = row
+        self.by_dest[dest_rel] = row
+        self.dirty = True
+        return row
+
+    def save(self):
+        if not self.dirty:
+            return
+        body = "\t".join(MAP_COLUMNS) + "\n"
+        for row in sorted(self.by_dest.values(), key=lambda r: r["dest_rel"]):
+            fields = [str(row.get(c, "")).replace("\t", " ") for c in MAP_COLUMNS]
+            body += "\t".join(fields) + "\n"
+        try:
+            write_file_atomic(self.path, body.encode("utf-8"))
+            self.dirty = False
+        except OSError as e:
+            print(f"  note: could not write {MAP_FILE}: {e}")
+
+
+# ── Navidrome playlists (Subsonic API) ──────────────────────────────
+#
+# The M30 does not import .m3u files at boot: playlist.ap builds M3U.LIB at the
+# end of every "filelist update", which the player runs after each USB
+# disconnect. A playlist entry is an 8-byte pointer to a track already in
+# MUSIC.LIB, so making a playlist means writing the text file and having the
+# tracks already indexed — nothing is copied unless --nd-copy-missing.
+#
+# Ceiling is 4,000 entries per playlist in stock firmware and in the patched
+# builds (that literal lives in the M3U scanner), hence --nd-limit 3900.
+
+ND_CONF = "~/.config/m30sync/navidrome.conf"
+ND_DEFAULT_URL = "http://192.168.31.38:4533"
+ND_DEFAULT_USER = "admin_jan"
+ND_SECRET_FILE = "~/.config/navidrome_secret"
+LIBRARY_ROOT = "/mnt/HAVAMAL/Music/00_CheckedDownloads"
+PL_FILE = "M30PL.TSV"
+
+DIALECTS = {
+    "bs": lambda rel: "\\" + rel.replace("/", "\\"),      # \Artist\Album\01 x.flac
+    "nolead": lambda rel: rel.replace("/", "\\"),         # Artist\Album\01 x.flac
+    "drive": lambda rel: "A:\\" + rel.replace("/", "\\"),  # A:\Artist\...
+    "slash": lambda rel: "/" + rel,                       # /Artist/Album/01 x.flac
+}
+
+
+def norm_key(s):
+    """Fold a name for matching: accents, case, '&', whitespace."""
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.lower().replace("&", " and ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def nd_settings():
+    cfg = {"url": ND_DEFAULT_URL, "user": ND_DEFAULT_USER,
+           "secret": ND_SECRET_FILE, "library": LIBRARY_ROOT}
+    p = Path(ND_CONF).expanduser()
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip().lower() in cfg:
+                cfg[k.strip().lower()] = v.strip()
+    for env, key in (("NAVIDROME_URL", "url"), ("NAVIDROME_USER", "user"),
+                     ("NAVIDROME_SECRET_FILE", "secret"),
+                     ("NAVIDROME_LIBRARY", "library")):
+        if os.environ.get(env):
+            cfg[key] = os.environ[env]
+    return cfg
+
+
+def nd_password(cfg):
+    p = Path(cfg["secret"]).expanduser()
+    if not p.is_file():
+        sys.exit(f"ERROR: Navidrome secret file not found: {p}\n"
+                 f"       expected a line 'NAVIDROME_PASS=<password>' "
+                 f"(or set NAVIDROME_SECRET_FILE)")
+    text = p.read_text(encoding="utf-8").strip()
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().upper() in ("NAVIDROME_PASS", "PASSWORD", "PASS"):
+                return v.strip()
+    return text
+
+
+class Navidrome:
+    """Minimal Subsonic client: only what playlist sync needs."""
+
+    def __init__(self, url, user, password):
+        self.url = url.rstrip("/")
+        self.user = user
+        self.salt = secrets.token_hex(8)
+        self.token = hashlib.md5((password + self.salt).encode("utf-8")).hexdigest()
+
+    def call(self, endpoint, **params):
+        q = {"u": self.user, "t": self.token, "s": self.salt,
+             "v": "1.16.1", "c": "m30sync", "f": "json"}
+        q.update(params)
+        url = f"{self.url}/rest/{endpoint}.view?" + urllib.parse.urlencode(q)
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                payload = json.load(r)
+        except Exception as e:
+            sys.exit(f"ERROR: Navidrome {endpoint} failed: {e}")
+        res = payload.get("subsonic-response") or {}
+        if res.get("status") != "ok":
+            err = res.get("error") or {}
+            sys.exit(f"ERROR: Navidrome {endpoint}: {err.get('message') or res}")
+        return res
+
+    def playlists(self):
+        return self.call("getPlaylists").get("playlists", {}).get("playlist", []) or []
+
+    def playlist(self, pid):
+        return self.call("getPlaylist", id=pid).get("playlist", {}) or {}
+
+    def download_url(self, media_id):
+        """Direct stream URL — the server resolves its own paths, so a rotten
+        media_file.path in the DB cannot break a copy."""
+        q = {"u": self.user, "t": self.token, "s": self.salt,
+             "v": "1.16.1", "c": "m30sync", "id": media_id}
+        return f"{self.url}/rest/download.view?" + urllib.parse.urlencode(q)
+
+
+def pick_playlists(all_playlists, names):
+    """Exact (folded) match first, then unique substring. Ambiguity is an error."""
+    chosen, errors = [], []
+    for want in names:
+        w = norm_key(want)
+        exact = [p for p in all_playlists if norm_key(p.get("name")) == w]
+        hits = exact or [p for p in all_playlists if w and w in norm_key(p.get("name"))]
+        if not hits:
+            errors.append(f"no playlist matches {want!r}")
+        elif len(hits) > 1:
+            errors.append(f"{want!r} is ambiguous: "
+                          + ", ".join(repr(p.get("name")) for p in hits[:6]))
+        else:
+            chosen.append(hits[0])
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}")
+        print("       use --nd-list [FILTER] to see the exact names")
+        sys.exit(1)
+    return chosen
+
+
+def card_tag_index(m30):
+    """(artist, album, title) -> [(dest_rel, seconds)] read off the card itself.
+
+    Fallback for tracks copied before the map existed, or by another tool.
+    Costs one mutagen pass over the card, so it is built only when needed.
+    """
+    index, scanned = {}, 0
+    for p in m30.rglob("*"):
+        if p.suffix.lower() not in AUDIO_EXTS:
+            continue
+        rel = p.relative_to(m30)
+        if any(part.startswith(".Trash") for part in rel.parts):
+            continue
+        try:
+            audio = MutagenFile(str(p))
+            if audio is None or audio.info is None:
+                continue
+            t = audio.tags or {}
+
+            def g(*keys):
+                for k in keys:
+                    try:
+                        v = t.get(k)
+                    except Exception:
+                        v = None
+                    if v:
+                        return str(v[0]) if isinstance(v, (list, tuple)) else str(v)
+                return ""
+
+            key = (norm_key(g("ARTIST", "artist", "TPE1")),
+                   norm_key(g("ALBUM", "album", "TALB")),
+                   norm_key(g("TITLE", "title", "TIT2")))
+            if not key[2]:
+                continue
+            index.setdefault(key, []).append((rel.as_posix(), float(audio.info.length)))
+            scanned += 1
+        except Exception:
+            continue
+    print(f"  card index: {scanned} tagged files")
+    return index
+
+
+def resolve_entry(entry, cmap, index, merged_albums):
+    """Return (dest_rel, how) or (None, reason) for one playlist entry."""
+    src_rel = (entry.get("path") or "").lstrip("/")
+    row = cmap.rows.get(src_rel)
+    if row and (cmap.m30 / row["dest_rel"]).exists():
+        return row["dest_rel"], "map"
+
+    artist = norm_key(entry.get("artist"))
+    album = norm_key(entry.get("album"))
+    title = norm_key(entry.get("title"))
+    dur = float(entry.get("duration") or 0)
+
+    cands = index.get((artist, album, title), [])
+    if not cands:
+        loose = [c for k, v in index.items() if k[0] == artist and k[2] == title for c in v]
+        cands = loose if len(loose) == 1 else []
+    if len(cands) > 1 and dur:
+        ranked = sorted(cands, key=lambda c: abs(c[1] - dur))
+        cands = [ranked[0]] if abs(ranked[0][1] - dur) <= 2.5 else []
+    if len(cands) == 1:
+        dest = cands[0][0]
+        src_key = (entry.get("path") or "").lstrip("/")
+        known = cmap.rows.get(src_key)
+        if not known or known["dest_rel"] != dest:
+            cmap.record_dest(dest, entry)
+        return dest, "tags"
+    if (artist, album) in merged_albums:
+        return None, "album is one gapless file"
+    return None, "not on card"
+
+
+def nd_fetch_source(nd, entry, cfg, fetch_dir):
+    """Local library file if it still exists, else a copy downloaded from Navidrome.
+
+    media_file.path rots (beets renames files after the row is written), so the
+    server is the reliable source: /rest/download streams the same bytes.
+    Returns (path, is_temp).
+    """
+    rel = entry.get("path") or ""
+    if rel:
+        candidate = Path(cfg["library"]).expanduser() / rel
+        if candidate.is_file():
+            return candidate, False
+    mid = entry.get("id") or ""
+    if not mid:
+        return None, False
+    fetch_dir = Path(fetch_dir)
+    fetch_dir.mkdir(parents=True, exist_ok=True)
+    dst = fetch_dir / f"nd-{mid}.{(entry.get('suffix') or 'flac').lower()}"
+    try:
+        with urllib.request.urlopen(nd.download_url(mid), timeout=300) as r, \
+                open(dst, "wb") as fh:
+            shutil.copyfileobj(r, fh, 1024 * 1024)
+    except Exception as e:
+        print(f"    ! Navidrome download failed: {e}")
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        return None, False
+    print(f"    ~ fetched from Navidrome (library path is stale): {rel or mid}")
+    return dst, True
+
+
+def nd_copy_missing(entry, nd, m30, args, cmap, cfg, stage_dir):
+    """Copy one playlist track that is not on the card yet."""
+    suffix = "." + (entry.get("suffix") or "").lower()
+    if suffix and suffix not in AUDIO_EXTS:
+        return None, f"format not supported ({suffix})"
+    src, is_temp = nd_fetch_source(nd, entry, cfg, Path(stage_dir) / "nd")
+    if src is None:
+        return None, "source missing"
+    staged = None
+    try:
+        staged, tags = stage_and_strip(src, stage_dir, strip=not args.no_strip)
+    except Exception as e:
+        return None, f"stage failed: {e}"
+    finally:
+        if is_temp and src is not None:
+            try:
+                src.unlink()
+            except OSError:
+                pass
+    if not tags:
+        return None, "no tags"
+    artist, title, album, track, genre, year = tags
+    disc, disctotal = read_disc(src)
+    albumartist = read_albumartist(src)
+    name = build_target_name(artist, title, src.suffix.lower(), track,
+                             disc=disc, disctotal=disctotal,
+                             with_artist=not args.no_artist_in_name)
+    if not name:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+        return None, "no name"
+    layout = "album-flat" if args.album_dirs else args.layout
+    target_dir = choose_target_dir(m30, artist, albumartist, album, layout)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst, k = target_dir / name, 2
+    while dst.exists() and dst.stat().st_size != staged.stat().st_size:
+        dst = target_dir / f"{Path(name).stem} ({k}){Path(name).suffix}"
+        k += 1
+    try:
+        if dst.exists() and dst.stat().st_size == staged.stat().st_size:
+            print(f"    = {dst.relative_to(m30).as_posix()} (already on card)")
+        else:
+            put_on_device(staged, dst)
+            print(f"    + {dst.relative_to(m30).as_posix()} "
+                  f"({staged.stat().st_size / 1024**2:.1f} MB)")
+    except Exception as e:
+        return None, f"copy failed: {e}"
+    finally:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+    cmap.record(src, dst, tags, media_id=entry.get("id", ""), via="copy-missing")
+    return dst.relative_to(m30).as_posix(), "copied"
+
+
+class PlaylistState:
+    """Which .m3u files this tool wrote, so it never clobbers the player's own."""
+
+    COLUMNS = ["name", "digest", "source", "entries", "when"]
+
+    def __init__(self, m30):
+        self.path = Path(m30) / PL_FILE
+        self.rows = {}
+        self.dirty = False
+        if not self.path.is_file():
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+                header = f.readline().rstrip("\r\n").split("\t")
+                if header[:len(self.COLUMNS)] != self.COLUMNS:
+                    return
+                for line in f:
+                    parts = line.rstrip("\r\n").split("\t")
+                    if len(parts) >= len(self.COLUMNS):
+                        self.rows[parts[0]] = dict(zip(self.COLUMNS, parts))
+        except OSError:
+            pass
+
+    def update(self, name, digest, source, entries):
+        self.rows[name] = {"name": name, "digest": digest, "source": source,
+                           "entries": str(entries),
+                           "when": time.strftime("%Y-%m-%d %H:%M")}
+        self.dirty = True
+
+    def save(self):
+        if not self.dirty:
+            return
+        body = "\t".join(self.COLUMNS) + "\n"
+        for row in sorted(self.rows.values(), key=lambda r: r["name"]):
+            body += "\t".join(str(row.get(c, "")) for c in self.COLUMNS) + "\n"
+        try:
+            write_file_atomic(self.path, body.encode("utf-8"))
+            self.dirty = False
+        except OSError as e:
+            print(f"  note: could not write {PL_FILE}: {e}")
+
+
+def playlist_filename(raw_name, pid, plstate):
+    """Card-safe .m3u stem: ASCII only, and never two playlists on one name."""
+    clean = "".join(c for c in safe_name(raw_name or "") if c.isascii()).strip(" ._-")
+    name = clean or f"playlist-{str(pid)[:6]}"
+    other = plstate.rows.get(name)
+    if other and other.get("source") != str(pid):
+        name = f"{name}-{str(pid)[:4]}"
+    return name, clean != (raw_name or "").strip()
+
+
+def sync_navidrome_playlists(args):
+    """Write Navidrome playlists to the card as .m3u files."""
+    m30 = Path(getattr(args, "target", None) or M30_MOUNT)
+    if not m30.is_dir():
+        sys.exit(f"ERROR: M30 not mounted at {m30}")
+
+    cfg = nd_settings()
+    nd = Navidrome(cfg["url"], cfg["user"], nd_password(cfg))
+    all_pl = nd.playlists()
+
+    if args.nd_list is not None:
+        flt = norm_key(args.nd_list)
+        rows = sorted(all_pl, key=lambda p: norm_key(p.get("name")))
+        shown = [p for p in rows if flt in norm_key(p.get("name"))]
+        for p in shown:
+            print(f"  {str(p.get('songCount', 0)):>5}  {p.get('name')}")
+        print(f"\n{len(shown)} of {len(all_pl)} playlists")
+        return 0
+
+    if args.nd_playlist_all:
+        wanted = sorted(all_pl, key=lambda p: norm_key(p.get("name")))
+        if len(wanted) > 40:
+            print(f"note: {len(wanted)} playlists — each one lands in the card root "
+                  f"and gets indexed; --nd-playlist picks fewer.")
+    else:
+        wanted = pick_playlists(all_pl, args.nd_playlist)
+    if not wanted:
+        print("No playlists selected.")
+        return 0
+
+    cmap = CardMap(m30, cfg["library"])
+    plstate = PlaylistState(m30)
+    merged_albums = {(norm_key(r.get("artist")), norm_key(r.get("album")))
+                     for r in cmap.by_dest.values() if r.get("via") == "merge"}
+    index = None
+    stage_dir = tempfile.mkdtemp(dir=(args.stage or None), prefix="m30stage-")
+    atexit.register(shutil.rmtree, stage_dir, ignore_errors=True)
+
+    eol = "\n" if args.nd_lf else "\r\n"
+    dialect = DIALECTS[args.nd_dialect]
+    out_dir = (m30 / args.nd_dir) if args.nd_dir else m30
+    if not args.dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    written = unchanged = failed = copied_tracks = 0
+    print()
+    for p in wanted:
+        raw_name = p.get("name") or ""
+        name, renamed = playlist_filename(raw_name, p.get("id", ""), plstate)
+        print(f"[{name}]")
+        if renamed:
+            print(f"  name folded for the card: {raw_name!r} -> {name!r}")
+        entries = nd.playlist(p["id"]).get("entry") or []
+        if not entries:
+            print("  empty — skipped")
+            continue
+        total = len(entries)
+        if total > args.nd_limit:
+            print(f"  firmware ceiling: keeping the first {args.nd_limit} of {total} entries")
+            entries = entries[:args.nd_limit]
+
+        resolved, missing = [], []
+        for e in entries:
+            dest, how = resolve_entry(e, cmap, index or {}, merged_albums)
+            if dest is None and index is None:
+                index = card_tag_index(m30)
+                dest, how = resolve_entry(e, cmap, index, merged_albums)
+            if dest is None and args.nd_copy_missing:
+                dest, how = nd_copy_missing(e, nd, m30, args, cmap, cfg, stage_dir)
+                if how == "copied":
+                    copied_tracks += 1
+            if dest is None:
+                missing.append((how, e))
+                continue
+            resolved.append(dest)
+
+        if missing:
+            reasons = Counter(m[0] for m in missing)
+            print("  missing: " + ", ".join(f"{n} ({r})" for r, n in reasons.most_common()))
+            for why, e in missing[:8]:
+                print(f"    - {e.get('artist') or '?'} — {e.get('title') or '?'}  [{why}]")
+            if len(missing) > 8:
+                print(f"    ... and {len(missing) - 8} more")
+        nonascii = [d for d in resolved if not d.isascii()]
+        for d in nonascii:
+            print(f"  note: non-ASCII path, the player may not resolve it: {d}")
+
+        if len(resolved) < args.nd_min_entries:
+            print(f"  only {len(resolved)} resolved track(s) — skipped (--nd-min-entries)")
+            continue
+        if len(name) > 22:
+            print(f"  note: {len(name)}-char name — keep playlist names short")
+
+        body = "".join(dialect(d) + eol for d in resolved)
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        target = out_dir / f"{name}.m3u"
+        rel_target = target.relative_to(m30).as_posix()
+        prev = plstate.rows.get(name)
+
+        if target.exists() and prev is None and not args.force:
+            print(f"  REFUSED: {rel_target} exists and was not written by m30sync "
+                  f"(--force overwrites)")
+            failed += 1
+            continue
+        if args.dry_run:
+            print(f"  would write {rel_target}: {len(resolved)} entries")
+            continue
+        if prev and prev.get("digest") == digest and target.exists() and not args.force:
+            print(f"  unchanged ({len(resolved)} entries)")
+            unchanged += 1
+            continue
+        try:
+            write_file_atomic(target, body.encode("utf-8"))
+        except OSError as e:
+            print(f"  ERROR writing {rel_target}: {e}")
+            failed += 1
+            continue
+        plstate.update(name, digest, p.get("id", ""), len(resolved))
+        print(f"  wrote {rel_target}: {len(resolved)} entries")
+        written += 1
+
+    plstate.save()
+    cmap.save()
+    print(f"\n{'=' * 50}")
+    print(f"Playlists written: {written}  |  unchanged: {unchanged}  |  failed: {failed}")
+    if copied_tracks:
+        print(f"Tracks copied for playlists: {copied_tracks}")
+    if written or unchanged or copied_tracks:
+        print("\nUnplug and replug the M30: the filelist update rebuilds M3U.LIB.")
+        print("MUSIC.LIB is not touched — no full tag rescan unless you run --clean.")
+    return 1 if failed else 0
 
 
 # ── transfer engine ────────────────────────────────────────────────
@@ -603,6 +1230,10 @@ def sync(args):
     free_gb = st.f_frsize * st.f_bavail / (1024**3)
     print(f"M30 mounted — {free_gb:.1f} GB free\n")
 
+    # Source-path -> card-path map: playlists resolve through this, and the
+    # names cannot be recomputed later because they depend on copy-time choices.
+    cmap = CardMap(m30, nd_settings()["library"])
+
     # Separate playlist files from regular sources
     playlist_sources = []
     regular_sources = []
@@ -617,7 +1248,7 @@ def sync(args):
     total_copied = total_skipped = total_errors = 0
     for ps in playlist_sources:
         print(f"[PLAYLIST] {ps.name}")
-        c, s, e = copy_playlist(ps, m30, args)
+        c, s, e = copy_playlist(ps, m30, args, cmap)
         total_copied += c
         total_skipped += s
         total_errors += e
@@ -662,7 +1293,7 @@ def sync(args):
     )
 
     if is_single_album and len(sources) > 1:
-        copied = copy_gapless_album(sources, m30, args)
+        copied = copy_gapless_album(sources, m30, args, cmap)
     else:
         # ── normal copy ──
         copied = skipped_cnt = error_cnt = 0
@@ -724,12 +1355,14 @@ def sync(args):
                 d_st, s_st = dst.stat(), staged.stat()
                 if (d_st.st_size == s_st.st_size
                         and abs(d_st.st_mtime - s_st.st_mtime) <= 2):
+                    cmap.record(src, dst, tags)
                     print("exists")
                     skipped_cnt += 1
                     continue
 
             try:
                 put_on_device(staged, dst)
+                cmap.record(src, dst, tags)
                 copied += 1
                 total_bytes += staged.stat().st_size
                 print(f"OK  ({staged.stat().st_size / 1024**2:.1f} MB)")
@@ -738,6 +1371,7 @@ def sync(args):
                     if dst.exists():
                         os.chmod(str(dst), stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
                     put_on_device(staged, dst)
+                    cmap.record(src, dst, tags)
                     copied += 1
                     total_bytes += staged.stat().st_size
                     print(f"OK (chmod) ({staged.stat().st_size / 1024**2:.1f} MB)")
@@ -756,6 +1390,8 @@ def sync(args):
             print(f"Note: {non_ascii} name(s) still contain non-Latin characters — the player may mis-render them.")
         if total_bytes:
             print(f"Transferred: {total_bytes / 1024**3:.2f} GB")
+
+    cmap.save()
 
     # ── DB cleanup ──
     prompt_db_cleanup(m30, args)
@@ -833,10 +1469,36 @@ def main():
                     help="Override the device mount point (testing)")
     ap.add_argument("--clean", action="store_true",
                     help="Only delete M30 database files, skip transfer")
+    # ── Navidrome playlists ──
+    ap.add_argument("--nd-playlist", action="append", metavar="NAME", default=[],
+                    help="Write a Navidrome playlist to the card as an .m3u "
+                         "(exact name or unique substring; repeatable)")
+    ap.add_argument("--nd-playlist-all", action="store_true",
+                    help="Write every Navidrome playlist")
+    ap.add_argument("--nd-list", nargs="?", const="", metavar="FILTER", default=None,
+                    help="List Navidrome playlists (optional substring filter) and exit")
+    ap.add_argument("--nd-copy-missing", action="store_true",
+                    help="Also copy the tracks a playlist needs but the card lacks")
+    ap.add_argument("--nd-limit", type=int, default=3900, metavar="N",
+                    help="Max entries per playlist (firmware ceiling is 4000; default 3900)")
+    ap.add_argument("--nd-dialect", choices=sorted(DIALECTS), default="bs",
+                    help="Path style inside the .m3u: bs (default), nolead, drive, slash")
+    ap.add_argument("--nd-lf", action="store_true",
+                    help="Write LF line endings instead of CRLF")
+    ap.add_argument("--nd-dir", metavar="SUB",
+                    help="Write the .m3u files into this card subfolder")
+    ap.add_argument("--nd-min-entries", type=int, default=1, metavar="N",
+                    help="Skip playlists with fewer resolved tracks (default 1)")
     args = ap.parse_args()
 
     if args.clean:
         cmd_clean(args)
+    elif args.nd_list is not None:
+        sys.exit(sync_navidrome_playlists(args))
+    elif args.nd_playlist or args.nd_playlist_all:
+        if args.source:
+            sync(args)               # copy first, so the card map is fresh
+        sys.exit(sync_navidrome_playlists(args))
     elif not args.source:
         ap.print_help()
     else:

@@ -44,15 +44,43 @@ The merged file gets:
 
 Use `--gapless` to skip the prompt, or `--no-gapless` to keep individual tracks.
 
-### Playlist upload
-Pass an `.m3u` or `.m3u8` file as source:
+### Playlists from Navidrome
+
+The player has a real playlist feature: `playlist.ap` builds `M3U.LIB` at the end of every
+"filelist update", and each entry is a pointer to a track already in `MUSIC.LIB`. So a playlist is
+just a text file of card-relative paths plus tracks that are already there.
+
 ```bash
-m30sync ~/Music/playlists/roadtrip.m3u
+m30sync --nd-list                      # 364 playlists, 134  Jazz Classics
+m30sync --nd-playlist "Jazz Classics"  # write Jazz Classics.m3u into the card root
+m30sync --nd-playlist "Rage Elite" --nd-copy-missing   # ... and copy what is missing
+m30sync --nd-playlist-all --nd-limit 500
 ```
-This creates a folder on the M30 named after the playlist (`roadtrip/`) and copies all referenced tracks with cleaned tags and standardised filenames. Tracks are copied, not symlinked — they work independently.
+
+- Paths are written as `\Artist\Album\01 Artist - Title.flac` with CRLF endings — a bare path list,
+  no `#EXTM3U`/`#EXTINF`, because those strings exist nowhere in the firmware.
+- `--nd-dialect bs|nolead|drive|slash` switches the path style if a firmware build wants another.
+- The firmware keeps **4,000 entries per playlist** (stock and patched), so `--nd-limit` defaults
+  to 3,900 and says so when it truncates.
+- Playlists are indexed on the next unplug; `MUSIC.LIB` is left alone, so there is no tag rescan.
+- Credentials come from `~/.config/navidrome_secret` (`NAVIDROME_PASS=…`) or
+  `~/.config/m30sync/navidrome.conf` (`URL=`, `USER=`, `LIBRARY=`) or `NAVIDROME_*` env vars.
+
+Copies are recorded in `M30MAP.TSV` in the card root (source path → card path). Destination names
+are derived — track prefix, ASCII folding, `(2)` collision counters — so they cannot be recomputed
+later; the map is what lets a playlist find a track that was copied weeks ago. Tracks that predate
+the map are matched by their own tags (artist, album, title, duration) and then written into it.
+
+### Playlist as a folder (legacy)
+
+Passing an `.m3u`/`.m3u8` file as a source still copies the referenced tracks into a folder named
+after the playlist. That is a folder, not a playlist: playback order is alphabetical by filename.
+Use `--nd-playlist` when you want the device's own playlist list.
 
 ### Filename standardisation
-All files are renamed to `Artist - Title.ext` — consistent, no track numbers, no underscores, no `(1)` suffixes.
+Files are named `NN Artist - Title.ext` (multi-disc: `1-01 …`) because the M30 sorts a folder
+alphabetically by filename and ignores `TRACKNUMBER`. Accents are folded to ASCII so FAT sorting
+and the ATJ parser agree.
 
 ### Database cleanup
 After transfer, prompts to delete `MUSIC.LIB` / `ALBUM.PIC` so the M30 rescans and builds a fresh library from the clean tags.
