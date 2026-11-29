@@ -40,6 +40,7 @@ import secrets
 import unicodedata
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1099,6 +1100,38 @@ def playlist_filename(raw_name, pid, plstate):
     return name, clean != (raw_name or "").strip()
 
 
+def nd_check(m30):
+    """Report what the player itself indexed: read M3U.LIB and count resolved entries."""
+    lib = m30 / "M3U.LIB"
+    if not lib.exists():
+        print("No M3U.LIB on the card — the player has not run a filelist update since "
+              "a playlist was added. Unplug and replug it.")
+        return 1
+    data = lib.read_bytes()
+    if data[:4] != b"M3U\x00":
+        print(f"{lib} does not start with an M3U signature — unexpected firmware layout.")
+        return 1
+    count = struct.unpack_from("<H", data, 8)[0]
+    print(f"M3U.LIB: {len(data)} bytes, {count} playlist(s) indexed by the player\n")
+    if not count:
+        print("The player indexed no playlists: no .m3u on the card resolved.")
+        return 0
+    for i in range(min(count, 64)):
+        rec = data[0x200 + i * 256: 0x200 + (i + 1) * 256]
+        name = rec[2:0x40].decode("utf-16-le", "replace").split("\x00")[0]
+        ext = rec[0xa4:0xa7].decode("latin-1", "replace").rstrip("\x00")
+        table = 37 + 16 * i
+        entries = 0
+        while True:
+            off = table * 512 + entries * 2
+            if off + 2 > len(data) or struct.unpack_from("<H", data, off)[0] != entries:
+                break
+            entries += 1
+        print(f"  {name}.{ext.lower():3s}  {entries:5d} entries")
+    print("\nEntries are what the player resolved, not what the .m3u contains: a line whose "
+          "path it cannot match (non-ASCII characters, a stale name) is dropped silently.")
+
+
 def sync_navidrome_playlists(args):
     """Write Navidrome playlists to the card as .m3u files."""
     m30 = Path(getattr(args, "target", None) or M30_MOUNT)
@@ -1562,6 +1595,8 @@ def main():
                          "required for --nd-playlist-all)")
     ap.add_argument("--nd-no-copy", action="store_true",
                     help="Write the .m3u only, without copying tracks the card lacks")
+    ap.add_argument("--nd-check", action="store_true",
+                    help="Report what the player indexed from M3U.LIB (no network, no writes)")
     ap.add_argument("--nd-limit", type=int, default=3900, metavar="N",
                     help="Max entries per playlist (firmware ceiling is 4000; default 3900)")
     ap.add_argument("--nd-dialect", choices=sorted(DIALECTS), default="bs",
@@ -1576,6 +1611,8 @@ def main():
 
     if args.clean:
         cmd_clean(args)
+    elif args.nd_check:
+        sys.exit(nd_check(Path(getattr(args, "target", None) or M30_MOUNT)))
     elif args.nd_list is not None:
         sys.exit(sync_navidrome_playlists(args))
     elif args.nd_playlist or args.nd_playlist_all or args.nd_playlist_id:
