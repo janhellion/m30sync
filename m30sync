@@ -24,6 +24,7 @@ Behaviour:
 import argparse
 import atexit
 import os
+import unicodedata
 import shutil
 import stat
 import subprocess
@@ -42,30 +43,100 @@ AUDIO_EXTS = {".flac", ".mp3"}
 
 # ── helpers ─────────────────────────────────────────────────────────
 
+MAX_NAME = 120
+
+
+def ascii_fold(s):
+    """Fold accents to ASCII (Óscar -> Oscar) so FAT sorting and the ATJ parser behave."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s)
+                   if not unicodedata.combining(c))
+
+
 def safe_name(s):
-    """Make a string filesystem-safe (exFAT-safe)."""
+    """Make a string filesystem-safe (exFAT-safe) and short enough to sort sensibly."""
+    s = ascii_fold(s)
     forbidden = '<>:"/\\|?*'
     for ch in forbidden:
         s = s.replace(ch, "_")
+    s = "".join(c for c in s if c >= " ")
     while "  " in s:
         s = s.replace("  ", " ")
     while "__" in s:
         s = s.replace("__", "_")
-    return s.strip("._ ")
+    s = s.strip("._ ")
+    if len(s) > MAX_NAME:
+        s = s[:MAX_NAME].rstrip("._ ")
+    return s
 
 
-def build_target_name(artist, title, ext, track=""):
-    """Build a clean filename with optional track prefix: 01 Artist - Title.ext"""
+def build_target_name(artist, title, ext, track="", disc=0, disctotal=0, with_artist=True):
+    """Build a filename that sorts correctly: '01 Artist - Title.ext'.
+
+    Multi-disc albums prefix the disc ('1-01 ...') because track numbers restart
+    per disc; without it disc 2 lands on top of disc 1 in the same folder.
+    """
     prefix = ""
     if track:
         try:
-            prefix = f"{int(track):02d} "
+            n = int(track)
+            prefix = f"{disc}-{n:02d} " if disctotal > 1 else f"{n:02d} "
         except (ValueError, TypeError):
             pass
-    base = " - ".join(p for p in [artist, title] if p)
+    parts = [artist, title] if with_artist else [title]
+    base = " - ".join(p for p in parts if p)
     if not base:
         return None
     return f"{prefix}{safe_name(base)}{ext}"
+
+
+def read_disc(path):
+    """Return (disc, disctotal) without modifying the file."""
+    ext = Path(path).suffix.lower()
+    try:
+        if ext == ".flac":
+            a = FLAC(path)
+            d = a.get("discnumber") or a.get("DISCNUMBER")
+            t = a.get("disctotal") or a.get("DISCTOTAL") or a.get("totaldiscs")
+            return (int(str(d[0]).split("/")[0]) if d else 0,
+                    int(str(t[0]).split("/")[0]) if t else 0)
+        if ext == ".mp3":
+            id3 = ID3(path)
+            d = str(id3.get("TPOS", "")).split("/")
+            return (int(d[0]) if d and d[0].isdigit() else 0,
+                    int(d[1]) if len(d) > 1 and d[1].isdigit() else 0)
+    except Exception:
+        pass
+    return 0, 0
+
+
+def read_albumartist(path):
+    """Album artist, so compilations stay one folder instead of scattering."""
+    ext = Path(path).suffix.lower()
+    try:
+        if ext == ".flac":
+            a = FLAC(path)
+            v = a.get("albumartist") or a.get("ALBUMARTIST")
+            return str(v[0]).strip() if v else ""
+        if ext == ".mp3":
+            id3 = ID3(path)
+            v = id3.get("TPE2")
+            return str(v).strip() if v else ""
+    except Exception:
+        pass
+    return ""
+
+
+def choose_target_dir(m30, artist, albumartist, album, layout):
+    """Pick the destination folder for the chosen layout."""
+    who = safe_name(albumartist or artist)
+    alb = safe_name(album)
+    if layout == "flat":
+        return m30
+    if layout == "album" and alb:
+        return m30 / who / alb if who else m30 / alb
+    if layout == "album-flat" and alb:
+        return m30 / safe_name(f"{who} - {alb}" if who else alb)
+    return m30 / who if who else m30
 
 
 def confirm(prompt, default=True):
@@ -183,6 +254,11 @@ def stage_and_strip(src, stage_dir, strip=True):
     tags = strip_tags(str(staged)) if strip else read_tags_quiet(src)
     if not tags:
         tags = read_tags_quiet(src)
+    # strip_tags() rewrites the file, which bumps its mtime to "now". Restore the
+    # source timestamps so the device copy mirrors them and re-runs can skip by
+    # (size, mtime) instead of re-transferring everything.
+    st = src.stat()
+    os.utime(staged, ns=(st.st_atime_ns, st.st_mtime_ns))
     return staged, tags
 
 
@@ -465,7 +541,10 @@ def copy_playlist(playlist_path, m30, args):
             continue
 
         artist, title, album, track, genre, year = tags
-        target_name = build_target_name(artist, title, src.suffix.lower(), track)
+        disc, disctotal = read_disc(src)
+        target_name = build_target_name(artist, title, src.suffix.lower(), track,
+                                        disc=disc, disctotal=disctotal,
+                                        with_artist=not args.no_artist_in_name)
         if not target_name:
             print("no name — skipped")
             skipped += 1
@@ -588,6 +667,9 @@ def sync(args):
         # ── normal copy ──
         copied = skipped_cnt = error_cnt = 0
         total_bytes = 0
+        layout = "album-flat" if args.album_dirs else args.layout
+        used_names = set()
+        non_ascii = 0
 
         for idx, (src, rel_dir) in enumerate(sources, 1):
             ext = src.suffix.lower()
@@ -606,27 +688,45 @@ def sync(args):
                 continue
 
             artist, title, album, track, genre, year = tags
-            target_name = build_target_name(artist, title, ext, track)
+            disc, disctotal = read_disc(src)
+            albumartist = read_albumartist(src)
+            target_name = build_target_name(artist, title, ext, track,
+                                            disc=disc, disctotal=disctotal,
+                                            with_artist=not args.no_artist_in_name)
             if not target_name:
                 print("no name — skipped")
                 skipped_cnt += 1
                 continue
 
-            if album and args.album_dirs:
-                album_dir = safe_name(f"{artist} - {album}" if artist else album)
-                target_dir = m30 / album_dir
-            elif artist:
-                target_dir = m30 / safe_name(artist)
-            else:
-                target_dir = m30
-
+            target_dir = choose_target_dir(m30, artist, albumartist, album, layout)
             target_dir.mkdir(parents=True, exist_ok=True)
             dst = target_dir / target_name
 
-            if dst.exists() and dst.stat().st_size == src.stat().st_size:
-                print("exists")
-                skipped_cnt += 1
-                continue
+            # Two different sources mapping to one name in this run: keep both.
+            # Disambiguation is deterministic (in-run only, never existence), so
+            # re-runs land on the same names and can skip instead of leaking (3), (4)…
+            if str(dst) in used_names:
+                stem, suffix2 = dst.stem, dst.suffix
+                k = 2
+                while str(target_dir / f"{stem} ({k}){suffix2}") in used_names:
+                    k += 1
+                dst = target_dir / f"{stem} ({k}){suffix2}"
+            used_names.add(str(dst))
+
+            if any(ord(c) > 127 for c in dst.name):
+                non_ascii += 1
+
+            # Skip only a genuinely identical copy: same size AND same mtime.
+            # Size alone hides re-tagged or re-mastered files. The 2-second
+            # tolerance absorbs exFAT's timestamp granularity, otherwise every
+            # run would re-copy everything it just wrote.
+            if dst.exists():
+                d_st, s_st = dst.stat(), staged.stat()
+                if (d_st.st_size == s_st.st_size
+                        and abs(d_st.st_mtime - s_st.st_mtime) <= 2):
+                    print("exists")
+                    skipped_cnt += 1
+                    continue
 
             try:
                 put_on_device(staged, dst)
@@ -652,6 +752,8 @@ def sync(args):
 
         print(f"\n{'=' * 50}")
         print(f"Copied: {copied}  |  Skipped: {skipped_cnt}  |  Errors: {error_cnt}")
+        if non_ascii:
+            print(f"Note: {non_ascii} name(s) still contain non-Latin characters — the player may mis-render them.")
         if total_bytes:
             print(f"Transferred: {total_bytes / 1024**3:.2f} GB")
 
@@ -710,7 +812,13 @@ def main():
     ap.add_argument("-y", "--yes", action="store_true",
                     help="Auto-answer yes to all prompts")
     ap.add_argument("--album-dirs", action="store_true",
-                    help="Create 'Artist - Album' subdirectories")
+                    help="Alias for --layout album-flat")
+    ap.add_argument("--layout", choices=["artist", "album", "album-flat", "flat"],
+                    default="artist",
+                    help="Folder layout: artist (default), album (Artist/Album), "
+                         "album-flat ('Artist - Album'), flat (root)")
+    ap.add_argument("--no-artist-in-name", action="store_true",
+                    help="Filenames become '01 Title.flac' instead of '01 Artist - Title.flac'")
     ap.add_argument("--gapless", action="store_true",
                     help="Merge album into single gapless file (skip prompt)")
     ap.add_argument("--no-gapless", action="store_true",
