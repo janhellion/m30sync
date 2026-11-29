@@ -7,8 +7,9 @@ Usage:
   m30sync /path/to/source/directory/                 # all files in dir (asks about gapless merge)
   m30sync /path/to/playlist.m3u                      # upload playlist as folder (legacy)
   m30sync --nd-list                                  # list Navidrome playlists
-  m30sync --nd-playlist "Chill Mix"                  # Navidrome playlist -> real .m3u on the card
-  m30sync --nd-playlist "Chill Mix" --nd-copy-missing  # ... and copy the tracks it needs
+  m30sync --nd-playlist "Chill Mix"                  # Navidrome playlist -> real .m3u on the card,
+                                                     # copying any tracks the card lacks
+  m30sync --nd-playlist "Chill Mix" --nd-no-copy     # write the .m3u only
   m30sync --clean                                     # only remove M30 DB files
   m30sync --gapless /path/to/album/                   # force merge without prompt
 
@@ -1142,6 +1143,15 @@ def sync_navidrome_playlists(args):
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Copying is the default for a playlist you named: "add this playlist" means
+    # the music comes with it, and a playlist of zero resolvable tracks is not an
+    # answer. --nd-no-copy keeps the old write-only behaviour. --nd-playlist-all
+    # does NOT copy unless asked — that would pull the whole library.
+    copy_missing = not args.nd_no_copy and (not args.nd_playlist_all or args.nd_copy_missing)
+    if args.nd_playlist_all and not args.nd_copy_missing:
+        print("note: --nd-playlist-all writes playlists only; add --nd-copy-missing "
+              "to copy their tracks too.")
+
     written = unchanged = failed = copied_tracks = 0
     print()
     for p in wanted:
@@ -1159,20 +1169,44 @@ def sync_navidrome_playlists(args):
             print(f"  firmware ceiling: keeping the first {args.nd_limit} of {total} entries")
             entries = entries[:args.nd_limit]
 
-        resolved, missing = [], []
+        # Pass 1 — where each entry lands, in playlist order.
+        slots, why_not = [], []
         for e in entries:
             dest, how = resolve_entry(e, cmap, index or {}, merged_albums)
             if dest is None and index is None:
                 index = card_tag_index(m30)
                 dest, how = resolve_entry(e, cmap, index, merged_albums)
-            if dest is None and args.nd_copy_missing:
-                dest, how = nd_copy_missing(e, nd, m30, args, cmap, cfg, stage_dir)
-                if how == "copied":
-                    copied_tracks += 1
-            if dest is None:
-                missing.append((how, e))
+            slots.append(dest)
+            why_not.append(None if dest else how)
+
+        # Pass 2 — fetch what the card lacks, before deciding the playlist is short.
+        copyable = []
+        if copy_missing and any(d is None for d in slots):
+            copyable = [e for e, d in zip(entries, slots)
+                        if d is None and ("." + (e.get("suffix") or "").lower()) in AUDIO_EXTS]
+            need = sum(int(e.get("size") or 0) for e in copyable)
+            free = shutil.disk_usage(str(m30)).free
+            print(f"  copying {len(copyable)} track(s), {need / 1024**3:.2f} GB "
+                  f"({free / 1024**3:.1f} GB free)")
+            if need and need > free - 512 * 1024**2:
+                print("  REFUSED: not enough free space on the card for this playlist")
+                failed += 1
                 continue
-            resolved.append(dest)
+            if not args.dry_run:
+                landed = {}
+                for e in copyable:
+                    dest, how = nd_copy_missing(e, nd, m30, args, cmap, cfg, stage_dir)
+                    if dest is not None:
+                        landed[id(e)] = dest
+                        if how == "copied":
+                            copied_tracks += 1
+                for i, e in enumerate(entries):
+                    if slots[i] is None and id(e) in landed:
+                        slots[i] = landed[id(e)]
+                        why_not[i] = None
+
+        resolved = [d for d in slots if d]
+        missing = [(why, e) for e, why, d in zip(entries, why_not, slots) if d is None]
 
         if missing:
             reasons = Counter(m[0] for m in missing)
@@ -1181,6 +1215,10 @@ def sync_navidrome_playlists(args):
                 print(f"    - {e.get('artist') or '?'} — {e.get('title') or '?'}  [{why}]")
             if len(missing) > 8:
                 print(f"    ... and {len(missing) - 8} more")
+        if args.dry_run and copyable:
+            print(f"  would copy {len(copyable)} track(s), then write "
+                  f"{len(resolved) + len(copyable)} entries")
+            continue
         nonascii = [d for d in resolved if not d.isascii()]
         for d in nonascii:
             print(f"  note: non-ASCII path, the player may not resolve it: {d}")
@@ -1520,7 +1558,10 @@ def main():
     ap.add_argument("--nd-list", nargs="?", const="", metavar="FILTER", default=None,
                     help="List Navidrome playlists (optional substring filter) and exit")
     ap.add_argument("--nd-copy-missing", action="store_true",
-                    help="Also copy the tracks a playlist needs but the card lacks")
+                    help="Copy missing tracks (default for a named playlist; "
+                         "required for --nd-playlist-all)")
+    ap.add_argument("--nd-no-copy", action="store_true",
+                    help="Write the .m3u only, without copying tracks the card lacks")
     ap.add_argument("--nd-limit", type=int, default=3900, metavar="N",
                     help="Max entries per playlist (firmware ceiling is 4000; default 3900)")
     ap.add_argument("--nd-dialect", choices=sorted(DIALECTS), default="bs",

@@ -52,10 +52,16 @@ just a text file of card-relative paths plus tracks that are already there.
 
 ```bash
 m30sync --nd-list                      # 364 playlists, 134  Jazz Classics
-m30sync --nd-playlist "Jazz Classics"  # write Jazz Classics.m3u into the card root
-m30sync --nd-playlist "Rage Elite" --nd-copy-missing   # ... and copy what is missing
+m30sync --nd-playlist "Jazz Classics"  # copy whatever is missing, then write the .m3u
+m30sync --nd-playlist "Jazz Classics" --nd-no-copy   # write the .m3u only
 m30sync --nd-playlist-all --nd-limit 500
 ```
+
+- **Missing tracks are copied by default** for a playlist you name — adding a playlist without its
+  music produces a playlist that resolves to nothing. `--nd-copy-missing` is therefore only needed
+  with `--nd-playlist-all` (which would otherwise pull the whole library), and `--nd-no-copy` goes
+  back to writing the `.m3u` alone. Free space is checked first and the size is printed before the
+  copy starts.
 
 - Paths are written as `\Artist\Album\01 Artist - Title.flac` with CRLF endings — a bare path list,
   no `#EXTM3U`/`#EXTINF`, because those strings exist nowhere in the firmware.
