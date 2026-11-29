@@ -115,5 +115,26 @@ check("state round-trips", reloaded.rows.get("Repeat Rewind", {}).get("digest") 
 check("digest is stable for identical bodies",
       hashlib.sha256(b"a\r\nb\r\n").hexdigest() == hashlib.sha256(b"a\r\nb\r\n").hexdigest())
 
+print("\nplaylist picking")
+PL = [{"id": "id-one", "name": "Ghosts Large_instant", "songCount": 20},
+      {"id": "id-two", "name": "Ghosts Large_instant", "songCount": 65},
+      {"id": "id-three", "name": "Ghosts Large_instant ", "songCount": 3},
+      {"id": "id-four", "name": "Modern Jungle 2026", "songCount": 858}]
+check("id selection is exact", [p["id"] for p in m.pick_playlists(PL, [], ["id-two"])] == ["id-two"])
+try:
+    m.pick_playlists(PL, ["Ghosts Large_instant"], [])
+    check("two identical names are ambiguous", False)
+except SystemExit:
+    check("two identical names are ambiguous", True)
+check("trailing space is not confused with a different name",
+      [p["id"] for p in m.pick_playlists(PL, ["Ghosts Large_instant "], [])] == ["id-three"])
+check("unique substring still works",
+      [p["id"] for p in m.pick_playlists(PL, ["jungle"], [])] == ["id-four"])
+try:
+    m.pick_playlists(PL, ["nothing like this"], [])
+    check("an unknown name is an error", False)
+except SystemExit:
+    check("an unknown name is an error", True)
+
 print("\nRESULT:", "all checks passed" if not fails else f"{len(fails)} FAILED: {fails}")
 sys.exit(1 if fails else 0)

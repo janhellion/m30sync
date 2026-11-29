@@ -823,24 +823,43 @@ class Navidrome:
         return f"{self.url}/rest/download.view?" + urllib.parse.urlencode(q)
 
 
-def pick_playlists(all_playlists, names):
-    """Exact (folded) match first, then unique substring. Ambiguity is an error."""
+def pick_playlists(all_playlists, names, ids=()):
+    """Pick playlists by id, then literal name, then folded name, then substring.
+
+    Names are not unique in this library (two playlists can share one exactly),
+    so an ambiguous name is an error that prints each candidate's id.
+    """
     chosen, errors = [], []
+    by_id = {p.get("id"): p for p in all_playlists}
+    for pid in ids:
+        p = by_id.get(pid)
+        if p is None:
+            errors.append(f"no playlist with id {pid!r}")
+        else:
+            chosen.append(p)
     for want in names:
-        w = norm_key(want)
-        exact = [p for p in all_playlists if norm_key(p.get("name")) == w]
-        hits = exact or [p for p in all_playlists if w and w in norm_key(p.get("name"))]
+        exact = [p for p in all_playlists if (p.get("name") or "") == want]
+        if not exact:
+            exact = [p for p in all_playlists if (p.get("name") or "").strip() == want.strip()]
+        if not exact:
+            w = norm_key(want)
+            exact = [p for p in all_playlists if norm_key(p.get("name")) == w]
+        hits = exact or [p for p in all_playlists
+                         if norm_key(want) and norm_key(want) in norm_key(p.get("name"))]
         if not hits:
             errors.append(f"no playlist matches {want!r}")
         elif len(hits) > 1:
-            errors.append(f"{want!r} is ambiguous: "
-                          + ", ".join(repr(p.get("name")) for p in hits[:6]))
+            errors.append(
+                f"{want!r} is ambiguous: "
+                + ", ".join(f"{p.get('name')!r} ({p.get('songCount', 0)} entries, "
+                            f"id {p.get('id')})" for p in hits[:6])
+                + " — pick one with --nd-playlist-id")
         else:
             chosen.append(hits[0])
     if errors:
         for e in errors:
             print(f"ERROR: {e}")
-        print("       use --nd-list [FILTER] to see the exact names")
+        print("       --nd-list shows every playlist with its id")
         sys.exit(1)
     return chosen
 
@@ -1076,7 +1095,7 @@ def sync_navidrome_playlists(args):
         rows = sorted(all_pl, key=lambda p: norm_key(p.get("name")))
         shown = [p for p in rows if flt in norm_key(p.get("name"))]
         for p in shown:
-            print(f"  {str(p.get('songCount', 0)):>5}  {p.get('name')}")
+            print(f"  {str(p.get('songCount', 0)):>5}  {p.get('id')}  {p.get('name')}")
         print(f"\n{len(shown)} of {len(all_pl)} playlists")
         return 0
 
@@ -1086,7 +1105,7 @@ def sync_navidrome_playlists(args):
             print(f"note: {len(wanted)} playlists — each one lands in the card root "
                   f"and gets indexed; --nd-playlist picks fewer.")
     else:
-        wanted = pick_playlists(all_pl, args.nd_playlist)
+        wanted = pick_playlists(all_pl, args.nd_playlist, args.nd_playlist_id)
     if not wanted:
         print("No playlists selected.")
         return 0
@@ -1475,6 +1494,9 @@ def main():
                          "(exact name or unique substring; repeatable)")
     ap.add_argument("--nd-playlist-all", action="store_true",
                     help="Write every Navidrome playlist")
+    ap.add_argument("--nd-playlist-id", action="append", metavar="ID", default=[],
+                    help="Select a playlist by id (shown by --nd-list); "
+                         "the only way to tell two identically named playlists apart")
     ap.add_argument("--nd-list", nargs="?", const="", metavar="FILTER", default=None,
                     help="List Navidrome playlists (optional substring filter) and exit")
     ap.add_argument("--nd-copy-missing", action="store_true",
@@ -1495,7 +1517,7 @@ def main():
         cmd_clean(args)
     elif args.nd_list is not None:
         sys.exit(sync_navidrome_playlists(args))
-    elif args.nd_playlist or args.nd_playlist_all:
+    elif args.nd_playlist or args.nd_playlist_all or args.nd_playlist_id:
         if args.source:
             sync(args)               # copy first, so the card map is fresh
         sys.exit(sync_navidrome_playlists(args))
