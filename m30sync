@@ -741,6 +741,18 @@ DIALECTS = {
 }
 
 
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{18,24}$")
+
+
+def _hint_playlist_id(sources):
+    """A bare Navidrome id in the source slot is a wrong-flag mistake, not a path."""
+    for s in sources:
+        if PLAYLIST_ID_RE.match(str(s).strip()):
+            print(f"  {s!r} looks like a Navidrome playlist id, not a path.")
+            print(f"  try: m30sync --nd-playlist-id {s} [--nd-copy-missing]")
+            return
+
+
 def norm_key(s):
     """Fold a name for matching: accents, case, '&', whitespace."""
     s = unicodedata.normalize("NFKD", s or "")
@@ -1290,6 +1302,7 @@ def sync(args):
     sources = list(collect_sources(regular_sources))
     if not sources:
         print("No audio files found in sources.")
+        _hint_playlist_id(regular_sources)
         return
     print(f"Found {len(sources)} audio files to process\n")
 
