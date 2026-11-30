@@ -52,10 +52,16 @@ just a text file of card-relative paths plus tracks that are already there.
 
 ```bash
 m30sync --nd-list                      # 364 playlists, 134  Jazz Classics
-m30sync --nd-playlist "Jazz Classics"  # copy whatever is missing, then write the .m3u
-m30sync --nd-playlist "Jazz Classics" --nd-no-copy   # write the .m3u only
+m30sync --nd-playlist "Jazz Classics"  # copy what's missing, then build Playlists/Jazz Classics/
+m30sync --nd-playlist "Jazz Classics" --nd-no-folder   # .m3u only, no playable folder
 m30sync --nd-playlist-all --nd-limit 500
 ```
+
+- **A named playlist produces a numbered folder**, because that is the only thing the player will
+  actually play in order: the `.m3u` is indexed into `M3U.LIB` but no screen ever lists it, and
+  `USERPLn.PL` entries written from that index come back "No songs found" (see
+  `references/userpl-playlists.md`). Tracks land in `Playlists/<name>/001 …` so the player's
+  alphabetical file order *is* the playlist order. `--nd-no-folder` writes the `.m3u` alone.
 
 - **Missing tracks are copied by default** for a playlist you name — adding a playlist without its
   music produces a playlist that resolves to nothing. `--nd-copy-missing` is therefore only needed

@@ -7,9 +7,9 @@ Usage:
   m30sync /path/to/source/directory/                 # all files in dir (asks about gapless merge)
   m30sync /path/to/playlist.m3u                      # upload playlist as folder (legacy)
   m30sync --nd-list                                  # list Navidrome playlists
-  m30sync --nd-playlist "Chill Mix"                  # Navidrome playlist -> real .m3u on the card,
-                                                     # copying any tracks the card lacks
-  m30sync --nd-playlist "Chill Mix" --nd-no-copy     # write the .m3u only
+  m30sync --nd-playlist "Chill Mix"                  # -> Playlists/Chill Mix/001.. in playlist order
+                                                     # (copies any track the card lacks)
+  m30sync --nd-playlist "Chill Mix" --nd-no-folder   # write the .m3u only
   m30sync --clean                                     # only remove M30 DB files
   m30sync --gapless /path/to/album/                   # force merge without prompt
 
@@ -1215,6 +1215,9 @@ def sync_navidrome_playlists(args):
     if args.nd_playlist_all and not args.nd_copy_missing:
         print("note: --nd-playlist-all writes playlists only; add --nd-copy-missing "
               "to copy their tracks too.")
+    # The player surfaces no external playlist, so the folder IS the deliverable: a numbered copy
+    # in playlist order is the only thing it will actually play in order.
+    folder_out = not args.nd_no_folder and (not args.nd_playlist_all or args.nd_folder)
 
     written = unchanged = failed = copied_tracks = 0
     print()
@@ -1282,6 +1285,9 @@ def sync_navidrome_playlists(args):
         if args.dry_run and copyable:
             print(f"  would copy {len(copyable)} track(s), then write "
                   f"{len(resolved) + len(copyable)} entries")
+            if folder_out:
+                print(f"  would copy {len(resolved) + len(copyable)} track(s) into "
+                      f"Playlists/{safe_name(name)}/ numbered 001.. so they play in playlist order")
             continue
         nonascii = [d for d in resolved if not d.isascii()]
         for d in nonascii:
@@ -1306,11 +1312,13 @@ def sync_navidrome_playlists(args):
             continue
         if args.dry_run:
             print(f"  would write {rel_target}: {len(resolved)} entries")
+            if folder_out and resolved:
+                folder_report(m30, name, resolved, args)
             continue
         if prev and prev.get("digest") == digest and target.exists() and not args.force:
             print(f"  unchanged ({len(resolved)} entries)")
             unchanged += 1
-            if args.nd_folder and resolved:
+            if folder_out and resolved:
                 folder_report(m30, name, resolved, args)
             continue
         try:
@@ -1322,7 +1330,7 @@ def sync_navidrome_playlists(args):
         plstate.update(name, digest, p.get("id", ""), len(resolved))
         print(f"  wrote {rel_target}: {len(resolved)} entries")
         written += 1
-        if args.nd_folder and resolved:
+        if folder_out and resolved:
             folder_report(m30, name, resolved, args)
 
     plstate.save()
@@ -1332,7 +1340,10 @@ def sync_navidrome_playlists(args):
     if copied_tracks:
         print(f"Tracks copied for playlists: {copied_tracks}")
     if written or unchanged or copied_tracks:
-        print("\nUnplug and replug the M30: the filelist update rebuilds M3U.LIB.")
+        print("\nUnplug and replug the M30: the filelist update runs on disconnect.")
+        if folder_out:
+            print("Play them from Music -> Playlists -> <playlist name>; the player shows no "
+                  "playlist menu entry for an .m3u, the folder is the playable copy.")
         print("MUSIC.LIB is not touched — no full tag rescan unless you run --clean.")
     return 1 if failed else 0
 
@@ -1631,8 +1642,10 @@ def main():
     ap.add_argument("--nd-no-copy", action="store_true",
                     help="Write the .m3u only, without copying tracks the card lacks")
     ap.add_argument("--nd-folder", action="store_true",
-                    help="Also copy the tracks into Playlists/<name>/ numbered in playlist order — "
-                         "the only construction the player actually plays in order")
+                    help="Copy the tracks into Playlists/<name>/ (default for a named playlist; "
+                         "needed explicitly for --nd-playlist-all)")
+    ap.add_argument("--nd-no-folder", action="store_true",
+                    help="Write the .m3u only, without building the playable folder")
     ap.add_argument("--nd-check", action="store_true",
                     help="Report what the player indexed from M3U.LIB (no network, no writes)")
     ap.add_argument("--nd-limit", type=int, default=3900, metavar="N",
