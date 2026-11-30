@@ -1100,6 +1100,37 @@ def playlist_filename(raw_name, pid, plstate):
     return name, clean != (raw_name or "").strip()
 
 
+def materialize_folder(m30, name, rels):
+    """Copy a playlist's tracks into a numbered folder so the player plays them in order.
+
+    The firmware surfaces no external playlists (see references/userpl-playlists.md), so a folder
+    whose filenames sort into playlist order is the only construct that actually plays back in that
+    order: the player sorts filenames alphabetically and ignores TRACKNUMBER.
+    """
+    folder = m30 / "Playlists" / safe_name(name)
+    folder.mkdir(parents=True, exist_ok=True)
+    copied = skipped = 0
+    for i, rel in enumerate(rels, 1):
+        src = m30 / rel
+        dst = folder / f"{i:03d} {Path(rel).name}"
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            skipped += 1
+            continue
+        put_on_device(src, dst)
+        copied += 1
+    return folder, copied, skipped
+
+
+def folder_report(m30, name, resolved, args):
+    """Materialise the playlist as a numbered folder, or say what it would do."""
+    if args.dry_run:
+        print(f"  would copy {len(resolved)} track(s) into Playlists/{safe_name(name)}/ "
+              f"numbered 001..{len(resolved):03d} so they play in playlist order")
+        return
+    folder, copied, skipped = materialize_folder(m30, name, resolved)
+    print(f"  folder {folder.relative_to(m30)}: {copied} copied, {skipped} already there")
+
+
 def nd_check(m30):
     """Report what the player itself indexed: read M3U.LIB and count resolved entries."""
     lib = m30 / "M3U.LIB"
@@ -1279,6 +1310,8 @@ def sync_navidrome_playlists(args):
         if prev and prev.get("digest") == digest and target.exists() and not args.force:
             print(f"  unchanged ({len(resolved)} entries)")
             unchanged += 1
+            if args.nd_folder and resolved:
+                folder_report(m30, name, resolved, args)
             continue
         try:
             write_file_atomic(target, body.encode("utf-8"))
@@ -1289,6 +1322,8 @@ def sync_navidrome_playlists(args):
         plstate.update(name, digest, p.get("id", ""), len(resolved))
         print(f"  wrote {rel_target}: {len(resolved)} entries")
         written += 1
+        if args.nd_folder and resolved:
+            folder_report(m30, name, resolved, args)
 
     plstate.save()
     cmap.save()
@@ -1595,6 +1630,9 @@ def main():
                          "required for --nd-playlist-all)")
     ap.add_argument("--nd-no-copy", action="store_true",
                     help="Write the .m3u only, without copying tracks the card lacks")
+    ap.add_argument("--nd-folder", action="store_true",
+                    help="Also copy the tracks into Playlists/<name>/ numbered in playlist order — "
+                         "the only construction the player actually plays in order")
     ap.add_argument("--nd-check", action="store_true",
                     help="Report what the player indexed from M3U.LIB (no network, no writes)")
     ap.add_argument("--nd-limit", type=int, default=3900, metavar="N",
