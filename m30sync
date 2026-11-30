@@ -1605,8 +1605,8 @@ def main():
     ap.add_argument("--album-dirs", action="store_true",
                     help="Alias for --layout album-flat")
     ap.add_argument("--layout", choices=["artist", "album", "album-flat", "flat"],
-                    default="artist",
-                    help="Folder layout: artist (default), album (Artist/Album), "
+                    default="album",
+                    help="Folder layout: album (default, Artist/Album), artist (Artist/), "
                          "album-flat ('Artist - Album'), flat (root)")
     ap.add_argument("--no-artist-in-name", action="store_true",
                     help="Filenames become '01 Title.flac' instead of '01 Artist - Title.flac'")

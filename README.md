@@ -24,7 +24,8 @@ m30sync --no-gapless /path/to/album/
 m30sync --clean
 
 # Create 'Artist - Album' subdirectories
-m30sync --album-dirs /path/to/album/
+m30sync --album-dirs /path/to/album/   # 'Artist - Album/' folders (alias for --layout album-flat)
+m30sync --layout artist /path/         # loose 'Artist/' folders instead of the default 'Artist/Album/'
 ```
 
 After the transfer, **unplug and replug the M30** so it rebuilds its MUSIC.LIB database from the clean tags.
